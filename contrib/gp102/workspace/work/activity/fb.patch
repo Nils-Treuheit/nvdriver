@@ -1,0 +1,51 @@
+--- a/envitop/model.py
++++ b/envitop/model.py
+@@ -181,7 +181,8 @@
+     pstate: str = ""
+     encoder: Optional[float] = None
+     decoder: Optional[float] = None
+-    mem_util: Optional[float] = None  # memory-bandwidth utilization, percent
++    mem_util: Optional[float] = None  # activity percentage
++    sampled_fb_ltc: bool = False
+     history: list[float] = field(default_factory=list)
+     mem_history: list[float] = field(default_factory=list)
+     driver: str = ""
+--- a/envitop/collectors/gpu.py
++++ b/envitop/collectors/gpu.py
+@@ -138,6 +138,7 @@
+                 clock_profile=row[14] if self._gp102 and len(row)>14 and row[14].startswith("P") else "",
+                 power_default_w=_num(row[15]) if self._gp102 and len(row)>15 else None,
+                 mem_util=_num(row[12]),
++                sampled_fb_ltc=self._gp102,
+             )
+             hist = self._hist.setdefault(idx, [])
+             if util is None:
+--- a/envitop/widgets/gpu.py
++++ b/envitop/widgets/gpu.py
+@@ -179,7 +179,7 @@
+                 vram_label.append(
+                     f"{gpu.mem_percent:.0f}%", style=f"bold {palette.gradient(gpu.mem_percent)}"
+                 )
+-                bandwidth = ""
++                bandwidth = " · FB/LTC" if gpu.sampled_fb_ltc else ""
+                 if gpu.clock_mem is not None:
+                     bandwidth += f" · MBW @ {gpu.clock_mem:.0f}MHz"
+                 bandwidth += f" {gpu.mem_util:.0f}%" if gpu.mem_util is not None else " —%"
+@@ -221,7 +221,7 @@
+                 if height >= 10:
+                     rows.append(Text(f"SM {metric(gpu.clock_sm, ' MHz')}   "
+                                      f"Memory {metric(gpu.clock_mem, ' MHz')}   "
+-                                     f"BW {metric(gpu.mem_util, '%')}"))
++                                     f"{'FB/LTC' if gpu.sampled_fb_ltc else 'BW'} {metric(gpu.mem_util, '%')}"))
+             space = height - len(rows) - 2
+             graphs = space >= 4 and left >= 18
+             for label, value, history, size in (
+@@ -532,7 +532,7 @@
+             )
+             lines.append(
+                 meter_row(
+-                    "MEM BANDWIDTH",
++                    "FB/LTC BUSY" if gpu.sampled_fb_ltc else "MEM BANDWIDTH",
+                     gpu.mem_util,
+                     f"{gpu.mem_util:.1f}%" if gpu.mem_util is not None else "—",
+                     palette.cyan,

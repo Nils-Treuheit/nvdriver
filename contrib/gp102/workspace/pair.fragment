@@ -1,0 +1,59 @@
+    def _pair(self, width, height, palette):
+        """Keep each card aligned with its process table below."""
+        left = (width - 1) // 2
+
+        def column(gpu, w, accent):
+            name = gpu.name.removeprefix("NVIDIA ").removeprefix("GeForce ")
+            heading = f"GPU{gpu.index} {name}"
+            if len(heading) > w:
+                heading = f"{gpu.index} {name.split(' ', 1)[-1]}"
+            temp = f"{gpu.temp_c:.0f}°C" if gpu.temp_c is not None else ""
+            if len(heading) + len(temp) + 1 <= w:
+                heading += temp.rjust(w - len(heading))
+            rows = [Text(heading, style=f"bold {accent}")]
+            if height == 2:
+                rows.append(Text(f"U {gpu.util:.0f}% M {gpu.mem_percent:.0f}%"))
+                return rows
+
+            def metric(value, unit):
+                return "—" if value is None else f"{value:.0f}{unit}"
+
+            if self.focused and height >= 6:
+                rows.append(Text(f"Driver {gpu.driver or '—'}   CUDA {gpu.cuda or '—'}", style=palette.dim))
+                rows.append(Text(f"Fan {metric(gpu.fan_pct, '%')}  {gpu.pstate or '—'}  "
+                                 f"Power {metric(gpu.power_w, 'W')}/{metric(gpu.power_limit_w, 'W')}"))
+                if height >= 10:
+                    rows.append(Text(f"SM {metric(gpu.clock_sm, ' MHz')}   "
+                                     f"Memory {metric(gpu.clock_mem, ' MHz')}   "
+                                     f"BW {metric(gpu.mem_util, '%')}"))
+            space = height - len(rows) - 2
+            graphs = space >= 4 and w >= 18
+            for label, value, history, size in (
+                ("UTIL", gpu.util, gpu.history, space // 2),
+                ("VRAM", gpu.mem_percent, gpu.mem_history, space - space // 2),
+            ):
+                pct = f"{value:.0f}%"
+                line = Text(label + " ", style=palette.dim)
+                if label == "VRAM":
+                    amount = f"{gpu.mem_used / 2**30:.1f}/{gpu.mem_total / 2**30:.1f}G "
+                    if line.cell_len + len(amount) + len(pct) + (1 if graphs else 6) <= w:
+                        line.append(amount, style=palette.text)
+                if not graphs:
+                    line.append_text(_context_bar(value, max(1, w - line.cell_len - 5), palette))
+                line.append(pct.rjust(max(4, w - line.cell_len)), style=f"bold {accent}")
+                rows.append(line)
+                if graphs:
+                    rows.extend(braille_graph(smooth_series(history or [value]), w, size,
+                                              palette, maximum=100, solid_color=accent, color_by="solid"))
+            return rows
+
+        a, b = self.state.gpus
+        right = width - left - 1
+        lines = []
+        for x, y in zip(column(a, left, palette.cyan), column(b, right, palette.magenta)):
+            line = _pad_text(x, left)
+            line.append("│", style=palette.faint)
+            line.append_text(_pad_text(y, right))
+            lines.append(line)
+        return _join(lines, width, height)
+

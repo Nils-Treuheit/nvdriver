@@ -1,0 +1,41 @@
+#!/bin/bash
+# Read the expected endpoint only. No driver loading, rescans or CUDA calls.
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin
+bdf=0000:05:00.0
+dev=/sys/bus/pci/devices/$bdf
+[[ -x /sys/bus/pci/devices ]] || { echo "PCI sysfs unavailable"; exit 2; }
+if [[ ! -d $dev ]]; then
+    echo "ABSENT: no PCI device enumerated at $bdf. Physical link state unknown."
+    # Report historical training failure only on this machine's bus 05 bridge.
+    bridge=/sys/bus/pci/devices/0000:04:00.0
+    if [[ -d $bridge/pci_bus/0000:05 ]] &&
+       journalctl -k -b --no-pager -g 'pci 0000:04:00[.]0: retraining failed' 2>/dev/null | grep -q 'retraining failed'; then
+        echo "This boot: PCIe link retraining failed on upstream port 0000:04:00.0."
+    fi
+    exit 1
+fi
+if ! read -r vendor < "$dev/vendor" || ! read -r device < "$dev/device"; then
+    echo "Cannot read PCI identity at $bdf"
+    exit 2
+fi
+if [[ $vendor != 0x10de || $device != 0x1b06 ]]; then
+    echo "Unexpected PCI ID $vendor:$device at $bdf. Expected 10de:1b06."
+    exit 2
+fi
+echo "FOUND: GTX 1080 Ti at $bdf (10de:1b06)"
+driver=$(readlink "$dev/driver" || true)
+driver=${driver##*/}
+echo "Driver: ${driver:-unbound}"
+if [[ -f /opt/nvdriver-1080ti/boot/insertion-pending ]]; then
+    echo "Boot guard: startup pending or previously incomplete"
+fi
+speed=$(cat "$dev/current_link_speed" 2>/dev/null || true)
+width=$(cat "$dev/current_link_width" 2>/dev/null || true)
+if [[ $speed =~ ^[1-9][0-9]*([.][0-9]+)?[[:space:]]GT/s([[:space:]]PCIe)?$ &&
+      $width =~ ^(1|2|4|8|12|16|32)$ && -d $dev ]]; then
+    echo "LINK UP: $speed x$width"
+else
+    echo "LINK UNCONFIRMED: speed=${speed:-unknown} width=${width:-unknown}"
+    exit 3
+fi

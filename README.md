@@ -2,6 +2,8 @@
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
+> **GP102 / GTX 1080 Ti fork (work in progress):** This fork publishes the validated GP102 display+compute workspace for [nvdriver/nvdriver#1253](https://github.com/nvdriver/nvdriver/issues/1253). Start with [`contrib/gp102/README.md`](contrib/gp102/README.md) and [`contrib/gp102/STATUS.md`](contrib/gp102/STATUS.md). The upstream driver tree is otherwise unchanged.
+
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.
 
 I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai

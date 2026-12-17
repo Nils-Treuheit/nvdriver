@@ -1,0 +1,103 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin
+(( EUID != 0 )) || exit 1
+bdf=0000:05:00.0
+dev=/sys/bus/pci/devices/$bdf
+shopt -s nullglob
+bound=(/sys/bus/pci/drivers/nvidia_rs/????:??:??.?)
+[[ ${#bound[@]} == 1 && ${bound[0]##*/} == "$bdf" &&
+   $(readlink "$dev/driver") == */nvidia_rs && $(<"$dev/device") == 0x1b06 &&
+   $(<"$dev/vendor") == 0x10de ]] || { echo "Expected only GP102 at $bdf on nvdriver" >&2; exit 1; }
+usr=/opt/nvdriver-1080ti/580.178.04/usr
+lib=$usr/lib/x86_64-linux-gnu
+root=$(realpath "$(dirname "$0")/..")
+stack=$root/gp102-stack
+venv=$stack/.venv
+nv=$venv/lib/python3.12/site-packages/nvidia
+toolkit=$stack/cuda
+if [[ ${1:-} == load128 ]]; then
+    nv=$root/gp102-cu128/.venv/lib/python3.13/site-packages/nvidia
+    toolkit=/usr/local/cuda-12.8
+fi
+for so in cuda_runtime/lib/libcudart.so.12 cublas/lib/libcublas.so.12 cudnn/lib/libcudnn.so.9; do
+    [[ -r "$nv/$so" ]] || { echo "Missing locked library $so" >&2; exit 1; }
+done
+for dir in "$nv"/*/lib; do lib=$lib:$dir; done
+ctl=/dev/nvidia-rs-rmapi-ctl
+gpu=/dev/nvidia-rs-rmapi-gpu0
+uvm=/dev/nvidia-rs-uvm
+for n in "$ctl" "$gpu" "$uvm"; do
+    [[ -c $n && -r $n && -w $n && $(stat -c %t "$n") == a ]] || { echo "Unavailable nvdriver node $n" >&2; exit 1; }
+done
+mounts=()
+mode=${1:?}; shift
+case "$mode" in
+    smi) cmd=("$usr/bin/nvidia-smi" "$@") ;;
+    native|trace|lfm|python|practical|attention|adapters|load126|load128|load-practical|load-attention|load-adapters|load-lfm)
+        id=$(stat -c '%t:%T' "$gpu")
+        mounts=(--setenv CUDA_VISIBLE_DEVICES 0 --setenv CUDA_HOME "$toolkit" --setenv TORCH_CUDA_ARCH_LIST 6.1 --setenv PATH "$toolkit/bin:/usr/bin:/bin"
+            --setenv HF_HUB_OFFLINE 1 --setenv USE_HUB_KERNELS NO --setenv TOKENIZERS_PARALLELISM false
+            --setenv OMP_NUM_THREADS 2 --ro-bind /sys/devices/system/node /sys/devices/system/node
+            --ro-bind /sys/devices/system/memory /sys/devices/system/memory
+            --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind "$root" "$root")
+        if [[ $mode == load* ]]; then
+            [[ $# == 2 && $1 =~ ^[0-9]{1,3}$ && $1 -ge 5 && $1 -le 600 && $2 =~ ^[1-4]$ ]] || exit 2
+        fi
+        if [[ $mode == load126 || $mode == load128 ]]; then
+            cmd=("$stack/bin/$mode" "$id" "$1" "$2")
+        elif [[ $mode == native || $mode == trace ]]; then
+            cmd=("$stack/bin/native" "$id")
+            if [[ $mode == trace ]]; then
+                trace=$(mktemp "$root/outputs/gp102-init.XXXXXXXX")
+                echo "Initialization trace: $trace"
+                mounts+=(--bind "$trace" /tmp/init.trace)
+                cmd=(/usr/bin/strace -f -o /tmp/init.trace -e trace=%file,ioctl,mmap "${cmd[@]}")
+            fi
+        else
+            pyhome=$(dirname "$(dirname "$(readlink "$venv/bin/python")")")
+            cache=${HF_HOME:-/mnt/HDD1/unsloth_and_hugging_face_models/huggingface}
+            mounts+=(--ro-bind "$pyhome" "$pyhome" --setenv HF_HOME /tmp/huggingface)
+            if [[ $mode == lfm || $mode == load-lfm || $mode == python ]]; then
+                snapshot=$cache/hub/models--LiquidAI--LFM3-VL-2B/snapshots/23387beda43c60310348e83e25f78f33c3140d3a
+                if [[ -d $snapshot ]]; then
+                    for name in config.json processor_config.json tokenizer_config.json tokenizer.json chat_template.jinja generation_config.json model.safetensors; do
+                        blob=$(realpath -e "$snapshot/$name")
+                        [[ $blob == "$cache/hub/"* && -f $blob ]] || exit 1
+                        mounts+=(--ro-bind "$blob" "/model/$name")
+                    done
+                    mounts+=(--setenv GP102_MODEL /model)
+                elif [[ $mode == lfm || $mode == load-lfm ]]; then
+                    echo "Missing LFM3-VL snapshot at $snapshot" >&2
+                    exit 1
+                fi
+            fi
+            cmd=("$venv/bin/python" -u)
+            case $mode in
+                load-*) cmd+=("$stack/tests/load.py" "${mode#load-}" "$id" "$1" "$2") ;;
+                lfm) cmd+=("$stack/tests/lfm.py" lfm "$id") ;;
+                practical) cmd+=("$stack/tests/practical.py" "$id") ;;
+                attention|adapters) cmd+=("$stack/tests/$mode.py") ;;
+                python)
+                    if [[ $PWD == "$HOME"/* || $PWD == /mnt/* ]]; then
+                        mounts+=(--bind "$PWD" /work --chdir /work)
+                    elif [[ $# != 0 && $1 != -c && $1 != -m && $1 != - && $1 != --version ]]; then
+                        echo "Run scripts from a project directory below home or /mnt." >&2
+                        exit 2
+                    fi
+                    cmd+=("$@") ;;
+            esac
+        fi ;;
+    *) exit 2 ;;
+esac
+exec bwrap --unshare-user --unshare-net --die-with-parent --clearenv \
+ --setenv PATH /usr/bin:/bin --setenv LC_ALL C.UTF-8 --setenv HOME /tmp \
+ --setenv LD_LIBRARY_PATH "$lib" --ro-bind /usr /usr --symlink usr/lib /lib \
+ --symlink usr/lib64 /lib64 --symlink usr/bin /bin --ro-bind "$usr" "$usr" \
+ --dev /dev --tmpfs /dev/shm --tmpfs /tmp --ro-bind /etc/ld.so.cache /etc/ld.so.cache --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group --proc /proc --tmpfs /proc/driver \
+ --dir "/proc/driver/nvidia/gpus/$bdf" --file 3 /proc/driver/nvidia/params \
+ --ro-bind /sys/module/nvidia_rs /sys/module/nvidia --ro-bind /sys/module/nvidia_rs /sys/module/nvidia_uvm \
+ --ro-bind "$dev" "$dev" --ro-bind /sys/devices/system/cpu /sys/devices/system/cpu \
+ --dev-bind "$ctl" /dev/nvidiactl --dev-bind "$gpu" /dev/nvidia0 --dev-bind "$uvm" /dev/nvidia-uvm \
+ --symlink /dev/nvidiactl /dev/char/195:255 --symlink /dev/nvidia0 /dev/char/195:0 \
+ --chdir /tmp "${mounts[@]}" -- "${cmd[@]}" 3<<<$'ModifyDeviceFiles: 0\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438'

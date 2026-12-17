@@ -1,0 +1,17 @@
+[Unit]
+Description=GP102 DisplayPort and CUDA for the GTX 1080 Ti
+After=systemd-modules-load.service
+RequiresMountsFor=/opt/nvdriver-1080ti/boot /var/log
+Before=display-manager.service
+ConditionKernelVersion=6.8.0-149-generic
+ConditionPathExists=!/etc/nvdriver-1080ti.disabled
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/nvdriver-1080ti/boot/load-gp102.sh
+RemainAfterExit=yes
+TimeoutStartSec=210
+Restart=no
+
+[Install]
+WantedBy=graphical.target

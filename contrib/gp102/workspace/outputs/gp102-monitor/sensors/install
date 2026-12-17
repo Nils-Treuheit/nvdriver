@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cd "$(dirname "$(realpath "$0")")"
+sha256sum -c module.sha256
+[[ $(uname -r) == 6.8.0-149-generic && $(modinfo -F name ./gp102_sensors.ko) == gp102_sensors ]]
+systemd-analyze verify ./gp102-sensors.service
+if [[ ${1:-} == --check ]]; then exit 0; fi
+[[ $# == 0 && $EUID == 0 ]]
+dest=/opt/nvdriver-1080ti/sensors
+install -d -m 0755 "$dest"
+install -m 0644 gp102_sensors.ko module.sha256 "$dest/"
+(cd "$dest" && sha256sum -c module.sha256)
+install -m 0644 gp102-sensors.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable gp102-sensors.service
+echo 'Enabled the independent sensor helper for the next graphical boot.'

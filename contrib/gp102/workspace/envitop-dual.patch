@@ -1,0 +1,600 @@
+--- a/envitop/app.py
++++ b/envitop/app.py
+@@ -406,6 +406,7 @@
+         self.query_one("#net-details").styles.height = "1fr"
+         self.query_one("#proc-summary").styles.display = "block" if self.view == "procs" else "none"
+         if self.view == "overview":
++            self.query_one("#gpu-top").styles.height = "2.5fr"
+             for panel_id, height in (
+                 ("panel-cpu", "2.6fr"),
+                 ("memory-content", "1.4fr"),
+@@ -1055,7 +1056,9 @@
+         self.query_one("#filesystem-panel", FilesystemPanel).update_data(disk)
+         self.query_one("#panel-disk").border_subtitle = f" {human_bytes(disk.read_rate + disk.write_rate)}/s "
+ 
+-        # GPU.
++        # Dual-card telemetry is rendered inside the two card columns.
++        if self.view == "gpu":
++            self.query_one("#panel-gpu-stats").display = len(snap.gpu.gpus) != 2
+         self.query_one("#gpu-panel", GpuPanel).update_data(snap.gpu, focused=self.view == "gpu")
+         self.query_one("#gpu-stats", GpuStatsPanel).update_data(snap.gpu)
+         if snap.gpu.gpus:
+@@ -1211,6 +1214,10 @@
+         self.proc_index = (
+             proc_match if proc_match >= 0 else min(max(self.proc_index, 0), max(0, len(procs) - 1))
+         )
++        if self.focus_area == "gpuprocs" and previous_gpu_pid is not None:
++            previous_card = self._displayed_gpu_processes[self.gpu_proc_index].gpu_index
++            gpu_match = next((i for i, row in enumerate(gpu_processes)
++                              if row.pid == previous_gpu_pid and row.gpu_index == previous_card), gpu_match)
+         self.gpu_proc_index = gpu_match
+         self._displayed_gpu_processes = gpu_processes
+         self._displayed_procs = procs
+--- a/envitop/model.py
++++ b/envitop/model.py
+@@ -173,6 +173,8 @@
+     mem_util: Optional[float] = None  # memory-bandwidth utilization, percent
+     history: list[float] = field(default_factory=list)
+     mem_history: list[float] = field(default_factory=list)
++    driver: str = ""
++    cuda: str = ""
+ 
+ 
+ @dataclass
+--- a/envitop/sampler.py
++++ b/envitop/sampler.py
+@@ -172,7 +172,8 @@
+                 # Keep the last complete process table while pmon is sampling.
+                 # Publishing an empty intermediate list makes the panel flash.
+                 if state.available:
+-                    state.processes = list(previous_state.processes)
++                    visible = {gpu.index for gpu in state.gpus}
++                    state.processes = [p for p in previous_state.processes if p.gpu_index in visible]
+                     self._gpu_unavailable_samples = 0
+                 elif previous_state.available:
+                     self._gpu_unavailable_samples += 1
+--- a/envitop/collectors/gpu.py
++++ b/envitop/collectors/gpu.py
+@@ -3,6 +3,8 @@
+ from __future__ import annotations
+ 
+ import csv
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
+ import shutil
+ import subprocess
+ import time
+@@ -26,7 +28,7 @@
+     return int(num) if num is not None else 0
+ 
+ 
+-class GpuCollector:
++class _SmiSource:
+     HISTORY = 240
+     QUERY = (
+         "index,name,utilization.gpu,memory.used,memory.total,"
+@@ -34,7 +36,9 @@
+         "pstate,utilization.memory"
+     )
+ 
+-    def __init__(self) -> None:
++    def __init__(self, executable: str) -> None:
++        self.executable = executable
++        self.offset = 0
+         self._hist: dict[int, list[float]] = {}
+         self._mem_hist: dict[int, list[float]] = {}
+         self._last_error = ""
+@@ -57,7 +61,7 @@
+             self._last_error = str(exc)
+             return ""
+         if out.returncode != 0:
+-            self._last_error = f"nvidia-smi exited {out.returncode}"
++            self._last_error = f"{self.executable} exited {out.returncode}"
+             return ""
+         self._last_command_ok = True
+         return out.stdout
+@@ -67,8 +71,9 @@
+         if self._driver and now - self._last_header_check < 60:
+             return self._driver
+         self._last_header_check = now
+-        out = self._run(["nvidia-smi"], timeout=3)
++        out = self._run([self.executable], timeout=3)
+         for line in out.splitlines():
++            line = line.replace("KMD Version:", "Driver Version:").replace("CUDA UMD Version:", "CUDA Version:")
+             if "Driver Version:" in line:
+                 self._driver = line.split("Driver Version:", 1)[1].strip().split()[0]
+             if "CUDA Version:" in line:
+@@ -82,11 +87,11 @@
+         self._read_driver()
+         return self._cuda
+ 
+-    def sample(self, proc_index: dict[int, ProcInfo], include_processes: bool = True) -> GpuState:
+-        if not shutil.which("nvidia-smi"):
++    def sample(self) -> GpuState:
++        if not shutil.which(self.executable):
+             return GpuState(available=False, error="nvidia-smi not found")
+         out = self._run(
+-            ["nvidia-smi", f"--query-gpu={self.QUERY}", "--format=csv,noheader,nounits"],
++            [self.executable, f"--query-gpu={self.QUERY}", "--format=csv,noheader,nounits"],
+             timeout=3,
+         )
+         if not out.strip():
+@@ -103,7 +108,7 @@
+             if len(row) < 13:
+                 continue
+             row = [c.strip() for c in row]
+-            idx = _int(row[0])
++            idx = _int(row[0]) + self.offset
+             util = _num(row[2]) or 0.0
+             mem_used = _int(row[3]) * 1024 * 1024
+             mem_total = _int(row[4]) * 1024 * 1024
+@@ -139,25 +144,16 @@
+         if not gpus:
+             return GpuState(available=False, error="no NVIDIA GPU detected")
+ 
+-        processes = (self._processes(proc_index, gpus) or []) if include_processes else []
+-        return GpuState(
+-            available=True,
+-            gpus=gpus,
+-            processes=processes,
+-            driver=self._read_driver() if include_processes else self._driver,
+-            cuda=self._cuda,
+-        )
+-
+-    def sample_processes(
+-        self, proc_index: dict[int, ProcInfo], gpus: list[GpuInfo]
+-    ) -> Optional[list[GpuProcess]]:
+-        return self._processes(proc_index, gpus)
++        self._read_driver()
++        for gpu in gpus:
++            gpu.driver, gpu.cuda = self._driver, self._cuda
++        return GpuState(available=True, gpus=gpus, driver=self._driver, cuda=self._cuda)
+ 
+     def _processes(self, proc_index: dict[int, ProcInfo], gpus: list[GpuInfo]) -> Optional[list[GpuProcess]]:
+         apps: dict[int, int] = {}
+         app_out = self._run(
+             [
+-                "nvidia-smi",
++                self.executable,
+                 "--query-compute-apps=pid,used_memory",
+                 "--format=csv,noheader,nounits",
+             ],
+@@ -171,7 +167,7 @@
+ 
+         # `u` reports per-process SM and memory-bandwidth activity. `m` adds
+         # instantaneous framebuffer allocation, including graphics processes.
+-        pmon = self._run(["nvidia-smi", "pmon", "-s", "um", "-c", "1"], timeout=4)
++        pmon = self._run([self.executable, "pmon", "-s", "um", "-c", "1"], timeout=4)
+         pmon_ok = self._last_command_ok
+         rows: list[GpuProcess] = []
+         seen: set[tuple[int, int]] = set()
+@@ -187,7 +183,7 @@
+             parts = line.split(None, max(0, len(columns) - 1)) if columns else line.split()
+             if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                 continue
+-            gpu_idx, pid = int(parts[0]), int(parts[1])
++            gpu_idx, pid = int(parts[0]) + self.offset, int(parts[1])
+             if pid <= 0:
+                 continue
+             key = (gpu_idx, pid)
+@@ -242,8 +238,10 @@
+         # Fallback: compute-apps are visible even when pmon is unsupported.
+         if not rows and not pmon_ok and not apps_ok:
+             return None
+-        if not rows and apps:
++        if len(gpus) == 1:
+             for pid, vram in apps.items():
++                if (gpus[0].index, pid) in seen:
++                    continue
+                 proc = proc_index.get(pid)
+                 rows.append(
+                     GpuProcess(
+@@ -266,3 +264,72 @@
+                 )
+         rows.sort(key=lambda p: (p.gpu_index, -(p.vram or 0), p.pid))
+         return rows
++
++
++class GpuCollector:
++    """Combine the host driver with the optional isolated Pascal monitor."""
++
++    QUERY = _SmiSource.QUERY
++    HISTORY = _SmiSource.HISTORY
++
++    def __init__(self) -> None:
++        host = shutil.which("nvidia-smi")
++        isolated = shutil.which("nvidia-smi-1080ti") or shutil.which(
++            str(Path.home() / ".local/bin/nvidia-smi-1080ti")
++        )
++        self.host = _SmiSource(host or "nvidia-smi")
++        self.extra = None
++        # The GP102-only launcher already aliases nvidia-smi to this helper.
++        if isolated and (not host or Path(host).resolve() != Path(isolated).resolve()):
++            self.extra = _SmiSource(isolated)
++            self.extra.offset = 1
++
++    def refresh_driver(self) -> str:
++        return self.host.refresh_driver() or (self.extra.refresh_driver() if self.extra else "")
++
++    def refresh_cuda(self) -> str:
++        return self.host.refresh_cuda() or (self.extra.refresh_cuda() if self.extra else "")
++
++    def sample(self, proc_index: dict[int, ProcInfo], include_processes: bool = True) -> GpuState:
++        state = self.host.sample()
++        if self.extra:
++            # Both drivers start their own numbering at zero. Keep the extra
++            # index stable across temporary host outages, including at startup.
++            if state.gpus:
++                last = max(g.index for g in state.gpus)
++                self.extra.offset = max(self.extra.offset, last + 1)
++            other = self.extra.sample()
++            if other.available:
++                if state.available:
++                    state.gpus.extend(other.gpus)
++                else:
++                    state = other
++            elif not state.available:
++                state.error += f"; {other.error}"
++        if include_processes and state.available:
++            state.processes = self.sample_processes(proc_index, state.gpus) or []
++        return state
++
++    def sample_processes(
++        self, proc_index: dict[int, ProcInfo], gpus: list[GpuInfo]
++    ) -> Optional[list[GpuProcess]]:
++        # Never combine local PID maps. A single PID may allocate on both cards.
++        sources = {self.host: []}
++        if self.extra:
++            sources[self.extra] = []
++        for gpu in gpus:
++            source = self.extra if self.extra and gpu.index >= self.extra.offset else self.host
++            sources[source].append(gpu)
++        active = [(src, group) for src, group in sources.items() if group]
++        if not active:
++            return []
++        if len(active) == 1:
++            source, devices = active[0]
++            return source._processes(proc_index, devices)
++        # pmon waits for a sampling interval. Sample both cards concurrently.
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            jobs = [pool.submit(src._processes, proc_index, group) for src, group in active]
++            results = [job.result() for job in jobs]
++        if all(rows is None for rows in results):
++            return None
++        return [row for rows in results if rows for row in rows]
+--- a/envitop/widgets/gpu.py
++++ b/envitop/widgets/gpu.py
+@@ -65,6 +65,9 @@
+             lines.append(Text("Install/verify nvidia-smi for GPU telemetry.", style=palette.faint))
+             return _join(lines, w, h)
+ 
++        if len(state.gpus) == 2:
++            return self._pair(w, h, palette)
++
+         if len(state.gpus) > 1:
+             if self.focused:
+                 return self._render_focused_cluster(state, w, h, palette)
+@@ -182,6 +185,65 @@
+                 lines.append(Text("─" * w, style=palette.faint))
+         return _join(lines, w, h)
+ 
++    def _pair(self, width, height, palette):
++        """Keep each card aligned with its process table below."""
++        left = (width - 1) // 2
++
++        def column(gpu, w, accent):
++            name = gpu.name.removeprefix("NVIDIA ").removeprefix("GeForce ")
++            heading = f"GPU{gpu.index} {name}"
++            if len(heading) > w:
++                heading = f"{gpu.index} {name.split(' ', 1)[-1]}"
++            temp = f"{gpu.temp_c:.0f}°C" if gpu.temp_c is not None else ""
++            if len(heading) + len(temp) + 1 <= w:
++                heading += temp.rjust(w - len(heading))
++            rows = [Text(heading, style=f"bold {accent}")]
++            if height == 2:
++                rows.append(Text(f"U {gpu.util:.0f}% M {gpu.mem_percent:.0f}%"))
++                return rows
++
++            def metric(value, unit):
++                return "—" if value is None else f"{value:.0f}{unit}"
++
++            if self.focused and height >= 6:
++                rows.append(Text(f"Driver {gpu.driver or '—'}   CUDA {gpu.cuda or '—'}", style=palette.dim))
++                rows.append(Text(f"Fan {metric(gpu.fan_pct, '%')}  {gpu.pstate or '—'}  "
++                                 f"Power {metric(gpu.power_w, 'W')}/{metric(gpu.power_limit_w, 'W')}"))
++                if height >= 10:
++                    rows.append(Text(f"SM {metric(gpu.clock_sm, ' MHz')}   "
++                                     f"Memory {metric(gpu.clock_mem, ' MHz')}   "
++                                     f"BW {metric(gpu.mem_util, '%')}"))
++            space = height - len(rows) - 2
++            graphs = space >= 4 and left >= 18
++            for label, value, history, size in (
++                ("UTIL", gpu.util, gpu.history, space // 2),
++                ("VRAM", gpu.mem_percent, gpu.mem_history, space - space // 2),
++            ):
++                pct = f"{value:.0f}%"
++                line = Text(label + " ", style=palette.dim)
++                if label == "VRAM":
++                    amount = f"{gpu.mem_used / 2**30:.1f}/{gpu.mem_total / 2**30:.1f}G "
++                    if line.cell_len + len(amount) + len(pct) + (1 if graphs else 6) <= w:
++                        line.append(amount, style=palette.text)
++                if not graphs:
++                    line.append_text(_context_bar(value, max(1, w - line.cell_len - 5), palette))
++                line.append(pct.rjust(max(4, w - line.cell_len)), style=f"bold {accent}")
++                rows.append(line)
++                if graphs:
++                    rows.extend(braille_graph(smooth_series(history or [value]), w, size,
++                                              palette, maximum=100, solid_color=accent, color_by="solid"))
++            return rows
++
++        a, b = self.state.gpus
++        right = width - left - 1
++        lines = []
++        for x, y in zip(column(a, left, palette.cyan), column(b, right, palette.magenta)):
++            line = _pad_text(x, left)
++            line.append("│", style=palette.faint)
++            line.append_text(_pad_text(y, right))
++            lines.append(line)
++        return _join(lines, width, height)
++
+     @staticmethod
+     def _render_cluster(state: GpuState, width: int, height: int, palette) -> Text:
+         """Pool multi-GPU capacity while retaining per-device color identity."""
+--- a/envitop/widgets/gpu_processes.py
++++ b/envitop/widgets/gpu_processes.py
+@@ -29,6 +29,7 @@
+         self.processes: list = []
+         self.selected = 0
+         self.gpu_totals: dict[int, int] = {}
++        self.gpu_names: dict[int, str] = {}
+         self.active_projects: list[str] = []
+         self.show_host_usage = False
+ 
+@@ -36,12 +37,15 @@
+         self, processes, selected: int, gpus=(), active_projects=(), *, show_host_usage=False
+     ) -> None:
+         next_processes = list(processes)
++        gpus = list(gpus)
++        next_names = {gpu.index: gpu.name for gpu in gpus}
+         next_totals = {gpu.index: gpu.mem_total for gpu in gpus}
+         next_projects = list(active_projects)
+         if (
+             self.processes == next_processes
+             and self.selected == selected
+             and self.gpu_totals == next_totals
++            and list(self.gpu_names.items()) == list(next_names.items())
+             and self.active_projects == next_projects
+             and self.show_host_usage == show_host_usage
+         ):
+@@ -49,6 +53,7 @@
+         self.processes = next_processes
+         self.selected = selected
+         self.gpu_totals = next_totals
++        self.gpu_names = next_names
+         self.active_projects = next_projects
+         self.show_host_usage = show_host_usage
+         self.refresh()
+@@ -57,13 +62,50 @@
+         palette = get_palette()
+         w = max(1, self.size.width)
+         h = max(1, self.size.height)
++        if self.show_host_usage and len(self.gpu_names) == 2 and w >= 3:
++            widths = ((w - 1) // 2, w // 2)
++            columns = []
++            for (index, name), width in zip(self.gpu_names.items(), widths):
++                model = name.removeprefix("NVIDIA ").removeprefix("GeForce ")
++                title = f"GPU{index}  {model}"
++                if cell_len(title) > width:
++                    title = model
++                heading = _line([(title, f"bold {palette.accent}")], width)
++                rows = [i for i, proc in enumerate(self.processes) if proc.gpu_index == index]
++                selected = rows.index(self.selected) if self.selected in rows else None
++                processes = [self.processes[i] for i in rows]
++                body = self._rows(processes, selected, width, h - 1, palette)
++                if not rows:
++                    body.append(_line([("No reported processes", palette.dim)], width))
++                columns.append([heading, *body])
++            lines = []
++            for y in range(h):
++                line = Text()
++                for side, column in enumerate(columns):
++                    if side:
++                        line.append("│", style=palette.faint)
++                    if y < len(column):
++                        line.append_text(column[y])
++                    else:
++                        line.append(" " * widths[side])
++                lines.append(line)
++            return _join(lines, w, h)
++
++        selected = self.selected if 0 <= self.selected < len(self.processes) else None
++        return _join(self._rows(self.processes, selected, w, h, palette), w, h)
++
++    def _rows(self, processes, selected, w, h, palette) -> list[Text]:
+         if h <= 1:
+-            return Text("GPU processes", style=palette.dim)
++            return [_line([("GPU processes", palette.dim)], w)]
+         lines: list[Text] = []
+-        remaining = max(0, w - (56 if self.show_host_usage else 44))
++        joint = not self.show_host_usage and len(self.gpu_names) > 1
++        gpu_width = 3 if joint else 1
++        remaining = max(0, w - (55 if self.show_host_usage else 43) - gpu_width)
++        compact = len(self.gpu_names) > 1 and remaining < 8
++        compact_sm = w >= 38
+         natural_process_width = max(
+             8,
+-            max((cell_len(proc.name or "?") for proc in self.processes), default=8),
++            max((cell_len(proc.name or "?") for proc in processes), default=8),
+         )
+         show_command = remaining >= 8 + 1 + 18
+         details_width = 26
+@@ -83,7 +125,7 @@
+         header = [
+             (f"{'PID':<9}", palette.dim),
+             (" ", palette.dim),
+-            (f"{'G':>1}", palette.dim),
++            ("GPU" if joint else "G", palette.dim),
+             (" ", palette.dim),
+             (f"{'T':>1}", palette.dim),
+             (" ", palette.dim),
+@@ -121,13 +163,19 @@
+             )
+         elif show_command:
+             header.extend([(" ", palette.dim), (f"{'COMMAND':<{command_width}}", palette.dim)])
++        if compact:
++            header = [("PID     ", palette.dim)]
++            if joint:
++                header.append(("GPU ", palette.dim))
++            if compact_sm:
++                header.append(("SM% ", palette.dim))
++            header.append(("     VRAM PROCESS", palette.dim))
+         lines.append(_line(header, w))
+         visible = max(1, h - 1)
+-        selected = self.selected if 0 <= self.selected < len(self.processes) else None
+         start = max(0, selected - visible + 1) if selected is not None else 0
+-        if selected is not None and start > max(0, len(self.processes) - visible):
+-            start = max(0, len(self.processes) - visible)
+-        rows = self.processes[start : start + visible]
++        if selected is not None and start > max(0, len(processes) - visible):
++            start = max(0, len(processes) - visible)
++        rows = processes[start : start + visible]
+         for offset, proc in enumerate(rows):
+             i = start + offset
+             selected_row = i == selected
+@@ -142,6 +190,16 @@
+             if proc.vram is not None and gpu_total > 0:
+                 free_pct = max(0.0, gpu_total - proc.vram) / gpu_total * 100.0
+                 vram_use = 100.0 - free_pct
++            if compact:
++                parts = [(f"{proc.pid:<7} ", palette.dim if not selected_row else "")]
++                if joint:
++                    parts.append((f"{proc.gpu_index:>3} ", palette.accent if not selected_row else ""))
++                if compact_sm:
++                    parts.append((f"{sm:>3} ", _process_usage_color(proc.sm, palette)))
++                parts.append((f"{vram:>9} ", _process_usage_color(vram_use, palette)))
++                parts.append((proc.name or "?", palette.text))
++                lines.append(_line(parts, w, base))
++                continue
+             runtime = "-"
+             if proc.runtime_s is not None:
+                 seconds = int(proc.runtime_s)
+@@ -153,7 +211,7 @@
+             parts = [
+                 (f"{proc.pid:<9}", palette.dim if not selected_row else ""),
+                 (" ", ""),
+-                (f"{proc.gpu_index:>1}", palette.accent if not selected_row else ""),
++                (f"{proc.gpu_index:>{gpu_width}}", palette.accent if not selected_row else ""),
+                 (" ", ""),
+                 (f"{proc.kind:>1}", palette.magenta if proc.kind == "G" else palette.green),
+                 (" ", ""),
+@@ -193,4 +251,4 @@
+             elif show_command:
+                 parts.extend([(" ", ""), (clip(proc.cmd or proc.name, command_width), palette.dim)])
+             lines.append(_line(parts, w, base))
+-        return _join(lines, w, h)
++        return lines
+--- /dev/null
++++ b/tests/gpu/test_dual.py
+@@ -0,0 +1,87 @@
++"""Live dual-driver checks. Run explicitly on a GP102 + RTX 5090 workstation."""
++
++import shutil
++import unittest
++from pathlib import Path
++
++from textual.app import App
++
++from envitop.collectors.gpu import GpuCollector
++from envitop.widgets import GpuPanel, GpuProcTable
++
++
++class GpuViews(App):
++    def compose(self):
++        yield GpuPanel()
++        yield GpuProcTable()
++
++
++class DualGpuTest(unittest.IsolatedAsyncioTestCase):
++    async def test_live_pair_and_views(self):
++        if not (shutil.which("nvidia-smi") and shutil.which("nvidia-smi-1080ti")
++                and Path("/dev/nvidia-rs-rmapi-gpu0").exists() and Path("/dev/nvidia0").exists()):
++            self.skipTest("Requires host NVIDIA and isolated GP102 devices and both monitors")
++
++        collector = GpuCollector()
++        previous = collector.sample({}, include_processes=False)
++        state = collector.sample({})
++        models = ("5090", "1080")
++        self.assertTrue(state.available, state.error)
++        self.assertEqual(len(state.gpus), 2, state.error)
++        indices = {gpu.index for gpu in state.gpus}
++        self.assertEqual(len(indices), 2)
++        for model in models:
++            self.assertEqual(sum(model in gpu.name for gpu in state.gpus), 1)
++        for gpu in state.gpus:
++            old = next(g for g in previous.gpus if g.name == gpu.name)
++            self.assertEqual(old.index, gpu.index)
++            self.assertEqual(gpu.history[-2:], [old.util, gpu.util])
++            self.assertEqual(gpu.mem_history[-2:], [old.mem_percent, gpu.mem_percent])
++        for proc in state.processes:
++            self.assertIn(proc.gpu_index, indices)
++
++        app = GpuViews()
++        async with app.run_test(size=(160, 40)) as pilot:
++            panel = app.query_one(GpuPanel)
++            table = app.query_one(GpuProcTable)
++            for width, height in ((160, 40), (58, 14)):
++                await pilot.resize_terminal(width, height)
++                for focused in (False, True):
++                    panel.update_data(state, focused=focused)
++                    table.update_data(state.processes, 0, state.gpus, show_host_usage=focused)
++                    await pilot.pause()
++                    summary = panel.render().plain
++                    listing = table.render().plain
++                    for model in models:
++                        self.assertIn(model, summary)
++                        if focused:
++                            self.assertIn(model, listing)
++                    if not focused:
++                        header = listing.splitlines()[0].split()
++                        self.assertIn("GPU", header)
++                        self.assertIn("PID", header)
++                        if state.processes:
++                            row = listing.splitlines()[1].split()
++                            self.assertEqual(row[header.index("PID")], str(state.processes[0].pid))
++                            device = row[header.index("GPU")]
++                            self.assertIn(str(state.processes[0].gpu_index), device)
++                        continue
++                    if width == 160:
++                        lines = listing.splitlines()
++                        for gpu in state.gpus:
++                            model = next(m for m in models if m in gpu.name)
++                            heading = next(i for i, line in enumerate(lines) if model in line)
++                            right = lines[heading].index(model) >= width // 2
++                            column = slice(width // 2, None) if right else slice(None, width // 2)
++                            section = [line[column] for line in lines[heading + 1:]]
++                            header_y = next(i for i, line in enumerate(section) if "PID" in line)
++                            pid_x = section[header_y].index("PID")
++                            expected = [p.pid for p in state.processes if p.gpu_index == gpu.index]
++                            visible = []
++                            for line in section[header_y + 1:]:
++                                field = line[pid_x:pid_x + 9].strip()
++                                if field.isdecimal():
++                                    visible.append(int(field))
++                            if expected:
++                                self.assertTrue(visible, model)
++                            self.assertEqual(visible, expected[:len(visible)], model)
+--- a/docs/tabs/gpu.md
++++ b/docs/tabs/gpu.md
+@@ -10,3 +10,12 @@
+ runtime. Device and process fields that the driver does not expose remain
+ unavailable rather than being estimated. See [Procs](procs.md) for GPU and
+ host process information in one table.
++
++## Two NVIDIA drivers
++
++The Python UI reads the standard nvidia-smi and, when installed, nvidia-smi-1080ti.
++Run ./envitop.sh for both cards. The GP102-only launcher keeps its single-card view.
++GPU numbers here identify display columns. Each driver may use its own CUDA device zero.
++Overview shows separate utilization and VRAM histories with compact meters in smaller terminals.
++The GPU tab pairs each card with its own process table. A shared PID can appear on both.
++Only processes reported by the drivers are shown. Missing sensor values remain unavailable.

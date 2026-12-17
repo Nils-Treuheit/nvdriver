@@ -1,0 +1,333 @@
+--- a/envitop/app.py
++++ b/envitop/app.py
+@@ -27,7 +27,7 @@
+     truncate_middle,
+ )
+ from .insights import diagnose
+-from .model import AgentSession, ProcInfo, Snapshot
++from .model import format_reading, format_util, AgentSession, ProcInfo, Snapshot
+ from .sampler import Sampler
+ from .widgets import (
+     AgentPortsPanel,
+@@ -1066,13 +1066,13 @@
+                 self.query_one("#panel-gpu").border_subtitle = ""
+             elif len(snap.gpu.gpus) == 1:
+                 g = snap.gpu.gpus[0]
+-                self.query_one("#panel-gpu").border_subtitle = f" {g.util:.0f}% {g.temp_c or 0:.0f}°C "
++                self.query_one("#panel-gpu").border_subtitle = f" {format_util(g.util)} {format_reading(g.temp_c, '°C')} "
+             else:
+                 hottest = snap.gpu.hottest_temp_c
+                 temp_text = f" max {hottest:.0f}°C" if hottest is not None else ""
+                 self.query_one(
+                     "#panel-gpu"
+-                ).border_subtitle = f" avg {snap.gpu.aggregate_util:.0f}% · VRAM {snap.gpu.aggregate_mem_percent:.0f}%{temp_text} "
++                ).border_subtitle = f" avg {format_util(snap.gpu.aggregate_util)} · VRAM {snap.gpu.aggregate_mem_percent:.0f}%{temp_text} "
+         elif self.view == "overview":
+             self.query_one("#panel-gpu").border_subtitle = ""
+         else:
+--- a/envitop/cli.py
++++ b/envitop/cli.py
+@@ -10,6 +10,7 @@
+ from typing import Optional
+ 
+ from . import __version__
++from .model import format_reading, format_util
+ 
+ 
+ def collect_once(scope: str = "recent"):
+@@ -79,9 +80,9 @@
+     if snapshot.gpu.available:
+         for gpu in snapshot.gpu.gpus:
+             print(
+-                f"GPU{gpu.index} {gpu.name}  {gpu.util:.0f}%  "
++                f"GPU{gpu.index} {gpu.name}  {format_util(gpu.util)}  "
+                 f"{human_bytes(gpu.mem_used)}/{human_bytes(gpu.mem_total)}  "
+-                f"{gpu.temp_c or 0:.0f}°C  {gpu.power_w or 0:.0f}W"
++                f"{format_reading(gpu.temp_c, '°C')}  {format_reading(gpu.power_w, 'W')}"
+             )
+         for proc in snapshot.gpu.processes[:8]:
+             runtime = "—"
+--- a/envitop/collectors/gpu.py
++++ b/envitop/collectors/gpu.py
+@@ -114,7 +114,9 @@
+                 continue
+             row = [c.strip() for c in row]
+             idx = _int(row[0]) + self.offset
+-            util = _num(row[2]) or 0.0
++            util = _num(row[2])
++            if util is None and not self._gp102:
++                util = 0.0
+             mem_used = _int(row[3]) * 1024 * 1024
+             mem_total = _int(row[4]) * 1024 * 1024
+             mem_pct = (mem_used / mem_total * 100.0) if mem_total else 0.0
+@@ -138,7 +140,10 @@
+                 mem_util=_num(row[12]),
+             )
+             hist = self._hist.setdefault(idx, [])
+-            hist.append(util)
++            if util is None:
++                hist.clear()
++            else:
++                hist.append(util)
+             if len(hist) > self.HISTORY:
+                 del hist[: len(hist) - self.HISTORY]
+             mhist = self._mem_hist.setdefault(idx, [])
+--- a/envitop/insights.py
++++ b/envitop/insights.py
+@@ -74,8 +74,8 @@
+             )
+         )
+     if snap.gpu.available and snap.gpu.gpus:
+-        busiest_gpu = max(snap.gpu.gpus, key=lambda gpu: gpu.util)
+-        if busiest_gpu.util >= 95:
++        busiest_gpu = max(snap.gpu.gpus, key=lambda gpu: -1 if gpu.util is None else gpu.util)
++        if busiest_gpu.util is not None and busiest_gpu.util >= 95:
+             found.append(
+                 Insight(
+                     "info",
+--- a/envitop/model.py
++++ b/envitop/model.py
+@@ -153,11 +153,19 @@
+         return "  -" if self.gmbw_pct is None else f"{self.gmbw_pct:3.0f}"
+ 
+ 
++def format_reading(value: Optional[float], unit: str) -> str:
++    return "N/A" if value is None else f"{value:.0f}{unit}"
++
++
++def format_util(value: Optional[float], spec: str = ".0f") -> str:
++    return "N/A" if value is None else format(value, spec) + "%"
++
++
+ @dataclass
+ class GpuInfo:
+     index: int = 0
+     name: str = "GPU"
+-    util: float = 0.0
++    util: Optional[float] = 0.0
+     mem_used: int = 0
+     mem_total: int = 0
+     mem_percent: float = 0.0
+@@ -190,9 +198,10 @@
+     cuda: str = ""
+ 
+     @property
+-    def aggregate_util(self) -> float:
+-        """Mean device utilization, treating each visible GPU as a cluster member."""
+-        return sum(gpu.util for gpu in self.gpus) / len(self.gpus) if self.gpus else 0.0
++    def aggregate_util(self) -> Optional[float]:
++        """Mean utilization across devices reporting a measurement."""
++        values = [gpu.util for gpu in self.gpus if gpu.util is not None]
++        return sum(values) / len(values) if values else None
+ 
+     @property
+     def aggregate_mem_util(self) -> Optional[float]:
+--- a/envitop/widgets/chrome.py
++++ b/envitop/widgets/chrome.py
+@@ -17,6 +17,7 @@
+     human_tokens,
+ )
+ from ..model import (
++    format_util,
+     Snapshot,
+ )
+ from .common import (
+@@ -116,9 +117,9 @@
+             return "GPU n/a · VRAM n/a"
+         if len(gpu_state.gpus) == 1:
+             gpu = gpu_state.gpus[0]
+-            return f"GPU {gpu.util:3.1f}% · VRAM {gpu.mem_percent:3.1f}%"
++            return f"GPU {format_util(gpu.util, '3.1f')} · VRAM {gpu.mem_percent:3.1f}%"
+         return (
+-            f"GPU cluster {len(gpu_state.gpus)} · avg {gpu_state.aggregate_util:3.1f}% · "
++            f"GPU cluster {len(gpu_state.gpus)} · avg {format_util(gpu_state.aggregate_util, '3.1f')} · "
+             f"VRAM {human_bytes(gpu_state.aggregate_mem_used)}/"
+             f"{human_bytes(gpu_state.aggregate_mem_total)} "
+             f"({gpu_state.aggregate_mem_percent:3.1f}%)"
+--- a/envitop/widgets/gpu.py
++++ b/envitop/widgets/gpu.py
+@@ -17,6 +17,7 @@
+     smooth_series,
+ )
+ from ..model import (
++    format_util,
+     GpuState,
+ )
+ from .common import (
+@@ -79,7 +80,7 @@
+             remainder = max(1, h - chart_height - 3)
+             lines = [Text("GPU UTILIZATION", style=palette.dim)]
+             lines.extend(
+-                braille_graph(
++                _missing_graph(chart_height) if gpu.util is None else braille_graph(
+                     smooth_series(gpu.history or [gpu.util]),
+                     w,
+                     chart_height,
+@@ -149,10 +150,10 @@
+             mem_h = max(1, graph_h - perf_h)
+             if show_graph_labels:
+                 util_label = Text("GPU UTIL", style=palette.dim)
+-                util_label.append(f" {gpu.util:.0f}%", style=f"bold {palette.gradient(gpu.util)}")
++                util_label.append(f" {format_util(gpu.util)}", style=f"bold {palette.gradient(gpu.util) if gpu.util is not None else palette.dim}")
+                 sm_clock = f"{gpu.clock_sm:.0f}MHz" if gpu.clock_sm is not None else ""
+                 lines.append(self._right_aligned(util_label, sm_clock, w, palette.dim))
+-            graph = braille_graph(
++            graph = _missing_graph(perf_h) if gpu.util is None else braille_graph(
+                 smooth_series(gpu.history or [gpu.util]),
+                 w,
+                 perf_h,
+@@ -204,7 +205,7 @@
+                 heading += temp.rjust(w - len(heading))
+             rows = [Text(heading, style=f"bold {accent}")]
+             if height == 2:
+-                rows.append(Text(f"U {gpu.util:.0f}% M {gpu.mem_percent:.0f}%"))
++                rows.append(Text(f"U {format_util(gpu.util)} M {gpu.mem_percent:.0f}%"))
+                 return rows
+ 
+             def metric(value, unit):
+@@ -227,7 +228,7 @@
+                 ("UTIL", gpu.util, gpu.history, space // 2),
+                 ("VRAM", gpu.mem_percent, gpu.mem_history, space - space // 2),
+             ):
+-                pct = f"{value:.0f}%"
++                pct = format_util(value)
+                 line = Text(label + " ", style=palette.dim)
+                 if label == "VRAM":
+                     amount = f"{gpu.mem_used / 2**30:.1f}/{gpu.mem_total / 2**30:.1f}G "
+@@ -237,7 +238,9 @@
+                     line.append_text(_context_bar(value, max(1, w - line.cell_len - 5), palette))
+                 line.append(pct.rjust(max(4, w - line.cell_len)), style=f"bold {accent}")
+                 rows.append(line)
+-                if graphs:
++                if graphs and value is None:
++                    rows.extend(Text() for _ in range(size))
++                elif graphs:
+                     rows.extend(braille_graph(smooth_series(history or [value]), w, size,
+                                               palette, maximum=100, solid_color=accent, color_by="solid"))
+             return rows
+@@ -273,7 +276,7 @@
+         summary = Text()
+         summary.append(f"GPU CLUSTER · {count} devices", style=f"bold {palette.accent}")
+         summary.append(
+-            f"   avg util {state.aggregate_util:.0f}%", style=f"bold {palette.gradient(state.aggregate_util)}"
++            f"   avg util {format_util(state.aggregate_util)}", style=f"bold {palette.gradient(state.aggregate_util) if state.aggregate_util is not None else palette.dim}"
+         )
+         if power is not None:
+             limit = f"/{power_limit:.0f}W" if power_limit is not None else ""
+@@ -299,11 +302,9 @@
+             capacity.append(f"   {versions}", style=palette.dim)
+         capacity = _pad_text(capacity, width)
+ 
+-        utilization_layers: list[list[float]] = []
++        utilization_layers, util_colors = _util_layers(gpus, colors)
+         memory_layers: list[list[float]] = []
+         for gpu in gpus:
+-            util_history = gpu.history or [gpu.util]
+-            utilization_layers.append([value / count for value in util_history])
+             mem_history = gpu.mem_history or [gpu.mem_percent]
+             weight = (gpu.mem_total / mem_total) if mem_total else 0.0
+             memory_layers.append([value * weight for value in mem_history])
+@@ -314,12 +315,12 @@
+         lines: list[Text] = [summary, capacity]
+         lines.append(Text("GPU UTIL · per-device contributions to cluster average", style=palette.dim))
+         lines.extend(
+-            braille_stacked_graph(
++            _missing_graph(chart_height) if not util_colors else braille_stacked_graph(
+                 utilization_layers,
+                 width,
+                 chart_height,
+                 palette,
+-                colors=colors,
++                colors=util_colors,
+                 maximum=100,
+             )
+         )
+@@ -339,7 +340,7 @@
+             details = Text()
+             details.append(f"GPU{gpu.index} ", style=f"bold {color}")
+             details.append(name, style=palette.text)
+-            details.append(f"   {gpu.util:.0f}%", style=f"bold {palette.gradient(gpu.util)}")
++            details.append(f"   {format_util(gpu.util)}", style=f"bold {palette.gradient(gpu.util) if gpu.util is not None else palette.dim}")
+             details.append(
+                 f"   VRAM {human_bytes(gpu.mem_used)}/{human_bytes(gpu.mem_total)}", style=palette.dim
+             )
+@@ -383,8 +384,7 @@
+             palette.orange,
+             palette.red,
+         )
+-        count = len(gpus)
+-        util_layers = [[value / count for value in (gpu.history or [gpu.util])] for gpu in gpus]
++        util_layers, util_colors = _util_layers(gpus, colors)
+         mem_total = state.aggregate_mem_total
+         mem_layers = [
+             [
+@@ -395,12 +395,12 @@
+         ]
+         lines = [Text("GPU UTILIZATION · CLUSTER MEAN", style=palette.dim)]
+         lines.extend(
+-            braille_stacked_graph(
++            _missing_graph(chart_height) if not util_colors else braille_stacked_graph(
+                 util_layers,
+                 width,
+                 chart_height,
+                 palette,
+-                colors=colors,
++                colors=util_colors,
+                 maximum=100,
+             )
+         )
+@@ -468,8 +468,8 @@
+                 meter_row(
+                     "AVG UTIL",
+                     state.aggregate_util,
+-                    f"{state.aggregate_util:.1f}%",
+-                    palette.gradient(state.aggregate_util),
++                    f"{format_util(state.aggregate_util, '.1f')}",
++                    palette.gradient(state.aggregate_util) if state.aggregate_util is not None else palette.dim,
+                 )
+             )
+             lines.append(
+@@ -526,8 +526,8 @@
+                 meter_row(
+                     "UTILIZATION",
+                     gpu.util,
+-                    f"{gpu.util:.1f}%",
+-                    palette.gradient(gpu.util),
++                    f"{format_util(gpu.util, '.1f')}",
++                    palette.gradient(gpu.util) if gpu.util is not None else palette.dim,
+                 )
+             )
+             lines.append(
+@@ -607,3 +607,13 @@
+             )
+             lines.append(Text(clip(versions, w), style=palette.faint))
+         return _join(lines, w, h)
++
++
++def _missing_graph(height: int) -> list[Text]:
++    return [Text("N/A")] + [Text() for _ in range(height - 1)]
++
++
++def _util_layers(gpus, colors):
++    measured = [(i, gpu) for i, gpu in enumerate(gpus) if gpu.util is not None]
++    layers = [[v / len(measured) for v in (gpu.history or [gpu.util])] for _, gpu in measured]
++    return layers, [colors[i % len(colors)] for i, _ in measured]
+--- a/envitop/widgets/insights.py
++++ b/envitop/widgets/insights.py
+@@ -16,6 +16,7 @@
+ )
+ from ..insights import Insight
+ from ..model import (
++    format_util,
+     Snapshot,
+ )
+ from .common import (
+@@ -100,7 +101,7 @@
+                 _line(
+                     [
+                         ("SELECTED GPU ", palette.dim),
+-                        (f"GPU{gpu.index} {gpu.util:.0f}%", palette.text),
++                        (f"GPU{gpu.index} {format_util(gpu.util)}", palette.text),
+                         ("   VRAM ", palette.dim),
+                         (f"{human_bytes(gpu.mem_used)}/{human_bytes(gpu.mem_total)}", palette.text),
+                     ],

@@ -1,0 +1,21 @@
+#!/bin/bash
+# Real GP102-only checks. Exit 2 means valid but incomplete telemetry.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+cd "$here/.."
+"$here/confirm"
+sensors=/opt/nvdriver-1080ti/sensors
+cmp gp102-monitor/sensors/module.sha256 "$sensors/module.sha256"
+(cd "$sensors" && sha256sum -c module.sha256)
+[[ -r /sys/module/gp102_sensors/srcversion &&
+   $(cat /sys/module/gp102_sensors/srcversion) == "$(modinfo -F srcversion "$sensors/gp102_sensors.ko")" ]] ||
+    { echo 'GP102 sensor module absent or different from installed version'; exit 1; }
+rc=0
+for check in check_policy check_sensors; do
+    [[ -f tests/telemetry/$check.py && -r tests/telemetry/$check.py ]] || { echo "Missing test $check"; exit 1; }
+    python3 -I "tests/telemetry/$check.py" || {
+        status=$?
+        if [[ $status == 2 ]]; then rc=2; else exit "$status"; fi
+    }
+done
+exit "$rc"

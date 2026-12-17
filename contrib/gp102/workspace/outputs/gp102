@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+here=$(dirname "$(realpath "$0")")
+exec "$here/../gp102-stack/gp102" "$@"

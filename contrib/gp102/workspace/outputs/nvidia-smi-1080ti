@@ -1,0 +1,40 @@
+#!/bin/bash
+# Query the isolated 580 NVML stack. Never forward management commands.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+stop() { echo "$*" >&2; exit 1; }
+raw=0
+if [[ ${1:-} == --raw ]]; then raw=1; shift; fi
+args=("$@")
+if [[ ${1:-} == --stats && $# == 1 ]]; then
+    args=(--query-gpu=name,pci.bus_id,memory.used,memory.free,memory.reserved,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw,fan.speed,fan.rpm,clock.profile,power.default_limit,power.limit,pstate --format=csv)
+elif [[ ${1:-} == pmon || ${1:-} == dmon ]]; then
+    [[ "$*" =~ ^[pd]mon(\ -s\ [a-z]+)?\ -c\ [1-9][0-9]*$ ]] || stop 'Use pmon or dmon with optional -s metrics and -c count'
+else
+    while (( $# )); do
+        case "$1" in
+            -L|--list-gpus|-q|--query|-x|--xml-format|-h|--help|--version|--help-query-gpu|--help-query-compute-apps) ;;
+            --query-gpu=*|--query-compute-apps=*|--format=*|--id=*|--display=*|--loop=*|--loop-ms=*) ;;
+            -i|-d|-l|-lms|--id|--display|--loop|--loop-ms)
+                [[ $# -ge 2 && $2 != -* ]] || stop "Missing value for $1"
+                shift ;;
+            *) stop "Unsupported monitoring argument: $1" ;;
+        esac
+        shift
+    done
+fi
+(( EUID != 0 )) || stop 'Run as your normal user without sudo.'
+bdf=0000:05:00.0
+dev=/sys/bus/pci/devices/$bdf
+opt=/opt/nvdriver-1080ti
+usr=$opt/580.178.04/usr
+lib=$usr/lib/x86_64-linux-gnu
+shopt -s nullglob
+bound=(/sys/bus/pci/drivers/nvidia_rs/????:??:??.?)
+[[ ${#bound[@]} == 1 && ${bound[0]##*/} == "$bdf" &&
+   $(readlink "$dev/driver") == */nvidia_rs && $(<"$dev/device") == 0x1b06 &&
+   $(<"$dev/vendor") == 0x10de ]] || { echo "Expected only GP102 at $bdf on nvdriver" >&2; exit 1; }
+[[ -x $usr/bin/nvidia-smi && -r $lib/libnvidia-ml.so.1 &&
+   $(realpath "$lib/libnvidia-ml.so.1") == "$lib/libnvidia-ml.so.580.178.04" ]] || stop 'Missing isolated R580 NVML or nvidia-smi'
+if (( ! raw )); then exec /usr/bin/python3 -I "$(dirname "$(realpath "$0")")/gp102-monitor/report.py" "${args[@]}"; fi
+exec "$(dirname "$(realpath "$0")")/gp102-monitor/isolate" smi "${args[@]}"

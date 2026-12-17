@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+p=/sys/bus/pci/devices/0000:05:00.0
+[[ $EUID = 0 && $(readlink "$p/driver") == */nvidia_rs && $(cat "$p/power/runtime_status") == active ]]
+[[ $(( $(cat /proc/sys/kernel/tainted) & 128 )) == 0 ]]
+[[ $(modinfo -F vermagic ./gp102_sensors.ko) == "$(uname -r) "* ]]
+sha256sum -c module.sha256
+if [[ ! -d /sys/module/gp102_sensors ]]; then
+    insmod ./gp102_sensors.ko || { journalctl -k -b --no-pager -g "gp102_sensors:" -o cat | tail -6; exit 1; }
+fi
+sleep 2
+for d in "$p"/hwmon/hwmon*; do
+    [[ $(cat "$d/name") == gp102board ]] || continue
+    for i in 1 2 3; do
+        echo "percent=$(cat "$d/fan_duty_percent") rpm=$(cat "$d/fan1_input") microwatts=$(cat "$d/power1_input" 2>/dev/null || echo unavailable)"
+        sleep 1
+    done
+done
+journalctl -k -b --no-pager -g 'gp102_sensors:' -o cat | tail -6

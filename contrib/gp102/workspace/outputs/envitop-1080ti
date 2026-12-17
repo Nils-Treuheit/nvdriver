@@ -1,0 +1,21 @@
+#!/bin/bash
+set -eu
+here=$(dirname "$(realpath "$0")")
+monitor=$here/gp102-monitor/bin
+export PATH="$monitor:$PATH"
+[[ $(command -v nvidia-smi) == "$monitor/nvidia-smi" && -x "$monitor/nvidia-smi" ]] || exit 1
+export ENVITOP_PYTHON=1
+if [[ ${1:-} == --check ]]; then
+    cd "$HOME/envitop"
+    python3 -B - <<'PY'
+from envitop.collectors.gpu import GpuCollector
+s=GpuCollector().sample({})
+if not s.available or len(s.gpus)!=1 or '1080 Ti' not in s.gpus[0].name:
+    raise SystemExit(f'GP102 collector failed: {s.error}')
+g=s.gpus[0]
+print('envitop',g.name,'MiB',g.mem_used//2**20,'/',g.mem_total//2**20,'fan %',g.fan_pct,'rpm',g.fan_rpm,'profile',g.clock_profile,'default W',g.power_default_w,'watts',g.power_w,'temp',g.temp_c,'util',g.util,'FB/LTC %',g.mem_util,'processes',len(s.processes))
+for p in s.processes: print(p.pid,p.kind,p.name,'VRAM MiB',p.vram//2**20 if p.vram is not None else 'N/A')
+PY
+else
+    exec bash "$HOME/envitop/envitop.sh" "$@"
+fi

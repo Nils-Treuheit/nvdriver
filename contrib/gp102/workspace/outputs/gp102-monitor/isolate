@@ -1,0 +1,87 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin
+(( EUID != 0 )) || exit 1
+bdf=0000:05:00.0
+dev=/sys/bus/pci/devices/$bdf
+shopt -s nullglob
+bound=(/sys/bus/pci/drivers/nvidia_rs/????:??:??.?)
+[[ ${#bound[@]} == 1 && ${bound[0]##*/} == "$bdf" &&
+   $(readlink "$dev/driver") == */nvidia_rs && $(<"$dev/device") == 0x1b06 &&
+   $(<"$dev/vendor") == 0x10de ]] || { echo "Expected only GP102 at $bdf on nvdriver" >&2; exit 1; }
+usr=/opt/nvdriver-1080ti/580.178.04/usr
+lib=$usr/lib/x86_64-linux-gnu
+root=$(realpath "$(dirname "$0")/../..")
+ctl=/dev/nvidia-rs-rmapi-ctl
+gpu=/dev/nvidia-rs-rmapi-gpu0
+uvm=/dev/nvidia-rs-uvm
+for n in "$ctl" "$gpu" "$uvm"; do
+    [[ -c $n && -r $n && -w $n && $(stat -c %t "$n") == a ]] || { echo "Unavailable nvdriver node $n" >&2; exit 1; }
+done
+mounts=()
+mode=${1:?}; shift
+case "$mode" in
+    smi) cmd=("$usr/bin/nvidia-smi" "$@") ;;
+    native|trace|lfm|python|practical)
+        id=$(stat -c '%t:%T' "$gpu")
+        mounts=(--setenv CUDA_VISIBLE_DEVICES 0 --setenv CUDA_HOME /usr/local/cuda-12.8
+            --setenv HF_HUB_OFFLINE 1 --setenv USE_HUB_KERNELS NO --setenv TOKENIZERS_PARALLELISM false
+            --setenv OMP_NUM_THREADS 2 --ro-bind /sys/devices/system/node /sys/devices/system/node
+            --ro-bind /sys/devices/system/memory /sys/devices/system/memory
+            --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind "$root" "$root")
+        if [[ $mode == native || $mode == trace ]]; then
+            libs=("$root"/gp102-cu128/.venv/lib/python*/site-packages/nvidia)
+            lib=$lib:$libs/cuda_runtime/lib:$libs/cublas/lib:$libs/cudnn/lib:$libs/cuda_nvrtc/lib
+            cmd=("$root/outputs/gp102-inference" "$id")
+            if [[ $mode == trace ]]; then
+                trace=$(mktemp "$root/outputs/gp102-init.XXXXXXXX")
+                echo "Initialization trace: $trace"
+                mounts+=(--bind "$trace" /tmp/init.trace)
+                cmd=(/usr/bin/strace -f -o /tmp/init.trace -e trace=%file,ioctl,mmap "${cmd[@]}")
+            fi
+        else
+            venv=$root/experiments/cu126
+            pyhome=$(dirname "$(dirname "$(readlink "$venv/bin/python")")")
+            cache=${HF_HOME:-/mnt/HDD1/unsloth_and_hugging_face_models/huggingface}
+            mounts+=(--ro-bind "$pyhome" "$pyhome" --setenv HF_HOME /tmp/huggingface)
+            if [[ $mode == lfm || $mode == python ]]; then
+                snapshot=$cache/hub/models--LiquidAI--LFM3-VL-2B/snapshots/23387beda43c60310348e83e25f78f33c3140d3a
+                if [[ -d $snapshot ]]; then
+                    for name in config.json processor_config.json tokenizer_config.json tokenizer.json chat_template.jinja generation_config.json model.safetensors; do
+                        blob=$(realpath -e "$snapshot/$name")
+                        [[ $blob == "$cache/hub/"* && -f $blob ]] || exit 1
+                        mounts+=(--ro-bind "$blob" "/model/$name")
+                    done
+                    mounts+=(--setenv GP102_MODEL /model)
+                elif [[ $mode == lfm ]]; then
+                    echo "Missing LFM3-VL snapshot at $snapshot" >&2
+                    exit 1
+                fi
+            fi
+            cmd=("$venv/bin/python" -u)
+            case $mode in
+                lfm) cmd+=("$root/experiments/probe.py" lfm "$id") ;;
+                practical) cmd+=("$root/gp102-ai/practical.py" "$id") ;;
+                python)
+                    if [[ $PWD == "$HOME"/* || $PWD == /mnt/* ]]; then
+                        mounts+=(--bind "$PWD" /work --chdir /work)
+                    elif [[ $# != 0 && $1 != -c && $1 != -m && $1 != - && $1 != --version ]]; then
+                        echo "Run scripts from a project directory below home or /mnt." >&2
+                        exit 2
+                    fi
+                    cmd+=("$@") ;;
+            esac
+        fi ;;
+    *) exit 2 ;;
+esac
+exec bwrap --unshare-user --unshare-net --die-with-parent --clearenv \
+ --setenv PATH /usr/bin:/bin --setenv LC_ALL C.UTF-8 --setenv HOME /tmp \
+ --setenv LD_LIBRARY_PATH "$lib" --ro-bind /usr /usr --symlink usr/lib /lib \
+ --symlink usr/lib64 /lib64 --symlink usr/bin /bin --ro-bind "$usr" "$usr" \
+ --dev /dev --tmpfs /dev/shm --tmpfs /tmp --ro-bind-try /etc/localtime /etc/localtime --ro-bind /etc/ld.so.cache /etc/ld.so.cache --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group --proc /proc --tmpfs /proc/driver \
+ --dir "/proc/driver/nvidia/gpus/$bdf" --file 3 /proc/driver/nvidia/params \
+ --ro-bind /sys/module/nvidia_rs /sys/module/nvidia --ro-bind /sys/module/nvidia_rs /sys/module/nvidia_uvm \
+ --ro-bind "$dev" "$dev" --ro-bind /sys/devices/system/cpu /sys/devices/system/cpu \
+ --dev-bind "$ctl" /dev/nvidiactl --dev-bind "$gpu" /dev/nvidia0 --dev-bind "$uvm" /dev/nvidia-uvm \
+ --symlink /dev/nvidiactl /dev/char/195:255 --symlink /dev/nvidia0 /dev/char/195:0 \
+ --chdir /tmp "${mounts[@]}" -- "${cmd[@]}" 3<<<$'ModifyDeviceFiles: 0\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438'

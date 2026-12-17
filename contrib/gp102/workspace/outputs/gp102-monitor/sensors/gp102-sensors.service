@@ -1,0 +1,19 @@
+[Unit]
+Description=GP102 board telemetry for 1458:374c
+After=nvdriver-1080ti.service display-manager.service
+Requisite=nvdriver-1080ti.service
+ConditionKernelVersion=6.8.0-149-generic
+ConditionPathExists=!/etc/nvdriver-1080ti.disabled
+ConditionPathExists=/sys/bus/pci/drivers/nvidia_rs/0000:05:00.0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/nvdriver-1080ti/sensors
+ExecStartPre=/usr/bin/sha256sum -c module.sha256
+ExecStart=/usr/sbin/insmod ./gp102_sensors.ko
+ExecStop=/usr/sbin/rmmod gp102_sensors
+RemainAfterExit=yes
+TimeoutStartSec=10
+
+[Install]
+WantedBy=graphical.target

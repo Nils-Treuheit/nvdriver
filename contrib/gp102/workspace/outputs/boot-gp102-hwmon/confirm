@@ -1,0 +1,47 @@
+#!/bin/bash
+# Read-only. Run before manually loading or restarting the driver.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+pkg=$(dirname "$(realpath "$0")")
+unit=nvdriver-1080ti.service
+cd /opt/nvdriver-1080ti/boot
+stop() {
+    echo "NOT CONFIRMED: $*" >&2
+    journalctl -b -u "$unit" --no-pager -n 120 | grep -E 'GP102|STOP|CUDA PASS|Loading|failed|skipped|incomplete' | tail -15 || true
+    journalctl -k -b --no-pager | grep 'nvidia_rs 0000:05:00.0:' | grep -E 'firmware|framebuffer|4c4700(70|bf|35)|4c470002' | tail -16 || true
+    exit 1
+}
+[[ $(uname -r) == 6.8.0-149-generic ]] || stop "kernel mismatch"
+[[ ! -e insertion-pending && ! -e /etc/nvdriver-1080ti.disabled ]] || stop "startup blocked"
+cmp "$pkg/modules.sha256" modules.sha256
+sha256sum -c "$pkg/modules.sha256"
+sha256sum -c "$pkg/repair.sha256"
+cmp "$unit" "/etc/systemd/system/$unit"
+enabled=$(systemctl is-enabled "$unit") || stop "cannot verify unit enablement"
+[[ $enabled == enabled ]] || stop "unit disabled"
+[[ ${1:-} != --preflight ]] || { echo "Preflight passed only"; exit 0; }
+boot=$(cat /proc/sys/kernel/random/boot_id)
+echo "Boot $boot"
+systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
+[[ $(systemctl show "$unit" -p SubState --value) == exited && $(systemctl show "$unit" -p Result --value) == success ]] || stop "startup did not complete"
+done_at=$(systemctl show "$unit" -p ActiveEnterTimestampMonotonic --value)
+login=$(systemctl show display-manager.service -p ExecMainStartTimestampMonotonic --value)
+(( done_at > 0 && done_at <= login )) || stop "cannot confirm service finished before display manager"
+for m in nvidia_rs nvidia_rs_modeset nvidia_rs_drm; do
+    [[ -s /sys/module/$m/srcversion && $(cat "/sys/module/$m/srcversion") == "$(modinfo -F srcversion "./$m.ko")" ]] || stop "$m source version"
+done
+dev=/sys/bus/pci/devices/0000:05:00.0
+[[ $(readlink "$dev/driver") == */nvidia_rs ]] || stop "GP102 binding"
+shopt -s nullglob
+ports=("$dev"/drm/card*/card*-DP-*)
+(( ${#ports[@]} == 3 )) || stop "missing connectors"
+for port in "${ports[@]}"; do echo "${port##*/} $(cat "$port/status") $(cat "$port/enabled")"; done
+echo "GP102 service started before display manager. Confirm visible images separately."
+records=$(journalctl -k -b --no-pager -o cat -g 'nvidia_rs_(modeset|drm):' ) || stop "display journal unavailable"
+[[ $records == *"nvidia_rs_drm:"* ]] || stop "cannot verify this boot's DRM journal"
+events=$(printf '%s\n' "$records" | grep -E 'nvidia_rs_(modeset|drm): (GP102 (head=|EVO channel|EVO update fault|scanout BAR1 allocation failed)|head [0-9]+ (flip|disable) commit failed)' || true)
+printf '%s\n' "$events" | tail -24
+if grep -Eq 'fault|failed' <<<"$events"; then
+    echo "Display errors recorded on this boot. Check the first failure."
+    exit 1
+fi
